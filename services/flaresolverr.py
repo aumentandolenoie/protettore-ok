@@ -47,6 +47,8 @@ import aiohttp
 
 import psutil
 
+from services import ram
+
 
 
 
@@ -686,6 +688,11 @@ class FlareSolverrManager:
         # FlareSolverr can leave Chromium, chromedriver, or Xvfb outside its
 
         # process group (or reparented after a cancelled solve).
+        # The Turnstile solver's private Xvfb is ours, not an orphan: killing it
+        # mid-solve crashes its Chromium and breaks DLStreams extractions.
+        from services import turnstile_cdp
+
+        solver_xvfb_pid = getattr(turnstile_cdp._XVFB_PROCESS, "pid", None)
 
         for candidate in psutil.process_iter(["pid", "name", "cmdline"]):
 
@@ -693,7 +700,7 @@ class FlareSolverrManager:
 
                 pid = candidate.info.get("pid")
 
-                if not pid or pid == os.getpid() or pid in tracked_procs:
+                if not pid or pid in (os.getpid(), solver_xvfb_pid) or pid in tracked_procs:
 
                     continue
 
@@ -767,6 +774,40 @@ class FlareSolverrManager:
 
 
 
+    @staticmethod
+
+    def _has_ram_headroom() -> bool:
+
+        """Refuse to spawn Chromium when the box is almost out of RAM."""
+
+        try:
+
+            available_mb = ram.available_bytes() / (1024 ** 2)
+
+        except Exception:
+
+            return True
+
+        minimum = float(os.getenv("FLARESOLVERR_MIN_AVAILABLE_MB", "400"))
+
+        if available_mb < minimum:
+
+            logger.warning(
+
+                "FlareSolverr: only %.0f MB RAM available (need %.0f MB), skipping solver",
+
+                available_mb,
+
+                minimum,
+
+            )
+
+            return False
+
+        return True
+
+
+
     async def solve(
 
         self,
@@ -792,6 +833,10 @@ class FlareSolverrManager:
                 "Route FlareSolverr assente: direct fallback disabilitato mentre WARP è attivo"
 
             )
+
+        if not self._has_ram_headroom():
+
+            raise FlareSolverrError("low RAM: FlareSolverr skipped")
 
 
 

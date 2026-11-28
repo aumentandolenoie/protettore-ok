@@ -6,6 +6,8 @@ import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 import aiohttp
 from services.dual.video import byte_range, video_only
+import services.dual.prefetch as dual_prefetch
+import services.extractor_subtitles as extractor_subtitles
 import config as _config
 from config import is_proxy_alive
 import services.proxy_shared as _shared
@@ -37,6 +39,8 @@ from services.proxy_shared import (
     final_curl_request_url,
     should_use_curl_cffi,
     is_special_cdn_stream,
+    host_needs_impersonation,
+    remember_impersonation_host,
     get_public_base_url,
     get_extractor_routing_overrides,
     request_log_context,
@@ -177,8 +181,10 @@ class HLSProxyStreamingMixin:
 
     @staticmethod
     def _is_valid_ts(data: bytes) -> bool:
-        """Unwrapped payload is usable only with a TS sync byte."""
-        return bool(data) and len(data) > 188 and data[0] == 0x47
+        """Unwrapped payload is usable only with repeated TS sync bytes."""
+        if not data or len(data) <= 188 * 2:
+            return False
+        return data[0] == 0x47 and data[188] == 0x47 and data[376] == 0x47
 
     async def handle_ts_segment(self, request):
         """Gestisce richieste per segmenti .ts"""
@@ -743,9 +749,12 @@ class HLSProxyStreamingMixin:
 
                 for header in [
                     "content-type",
-                    "content-length",
-                    "content-range",
-                    "accept-ranges",
+                    # Canonical casing: Samsung AVPlay matches these names
+                    # case-sensitively and ignores lowercase Content-Range,
+                    # so non-faststart MP4s never seek to their moov box.
+                    "Content-Length",
+                    "Content-Range",
+                    "Accept-Ranges",
                     "last-modified",
                     "etag",
                 ]:
@@ -920,6 +929,59 @@ class HLSProxyStreamingMixin:
             )
             return web.Response(text=f"Segment error: {str(e)}", status=500)
 
+    @staticmethod
+    def _loopback_base(request) -> str:
+        sockname = request.transport.get_extra_info("sockname") if request.transport else None
+        port = sockname[1] if sockname else int(os.environ.get("PORT", "7860"))
+        return f"http://127.0.0.1:{port}"
+
+    async def _waf_impersonation_works(self, stream_url, headers, session_proxy, disable_ssl) -> bool:
+        """One-shot check: does the same request pass with a browser TLS fingerprint?
+
+        Some Cloudflare-fronted hosts answer 403 to aiohttp (JA3/JA4) regardless
+        of WARP, but 200 to curl_cffi impersonation. On success the caller
+        remembers the host, so following manifests/segments skip aiohttp.
+        """
+        session_cls = get_curl_async_session()
+        if session_cls is None:
+            return False
+        curl_kwargs = {"impersonate": "chrome124"}
+        curl_options = _config.get_curl_ipv4_options(session_proxy).get("curl_options")
+        if curl_options:
+            curl_kwargs["curl_options"] = curl_options
+        curl_s = None
+        try:
+            curl_s = session_cls(**curl_kwargs)
+            resp = await curl_s.get(
+                final_curl_request_url(stream_url),
+                headers=prepare_curl_headers(stream_url, headers),
+                proxies=_config.get_curl_proxy_map(session_proxy),
+                verify=not disable_ssl,
+                timeout=15,
+                stream=True,
+                allow_redirects=True,
+            )
+            try:
+                return resp.status_code in (200, 206)
+            finally:
+                try:
+                    await resp.aclose()
+                except Exception:
+                    pass
+        except Exception as exc:
+            logger.debug(
+                "Impersonation probe failed for %s: %s",
+                stream_url,
+                exc,
+            )
+            return False
+        finally:
+            if curl_s is not None:
+                try:
+                    await curl_s.close()
+                except Exception:
+                    pass
+
     async def _proxy_stream(self, request, stream_url, stream_headers, bypass_warp=None, forced_proxy=None, force_direct=None, extractor_key=None, stream_key=None):
         """Effettua il proxy dello stream con gestione manifest e AES-128"""
         is_hls_segment_request = request.path.startswith("/proxy/hls/segment.")
@@ -929,6 +991,27 @@ class HLSProxyStreamingMixin:
                 raise ValueError()
         except ValueError:
             return web.Response(status=400, text="Invalid DUAL video track")
+        prefetch_stream = stream_key or request.query.get("stream_key", "")
+        is_dual_prefetch = request.headers.get(dual_prefetch.PREFETCH_HEADER) == "1"
+        if dual_video_track and is_hls_segment_request and not is_dual_prefetch:
+            segment_key = request.query.get("d", "")
+            cached_segment = await dual_prefetch.lookup(segment_key, dual_video_track)
+            if cached_segment is not None:
+                body, status, content_range = byte_range(cached_segment, request.headers.get("Range"))
+                cached_headers = {
+                    "Content-Type": "video/mp4",
+                    "Accept-Ranges": "bytes",
+                    "Content-Length": str(len(body)),
+                    "Cache-Control": "no-transform",
+                    "Content-Encoding": "identity",
+                    "Access-Control-Allow-Origin": "*",
+                    "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+                    "Access-Control-Allow-Headers": "Range, Content-Type",
+                }
+                if content_range:
+                    cached_headers["Content-Range"] = content_range
+                dual_prefetch.schedule_after(segment_key, dual_video_track, self._loopback_base(request), stream=prefetch_stream)
+                return web.Response(body=body, status=status, headers=cached_headers)
         if bypass_warp is None:
             bypass_warp = request.query.get("warp", "").lower() == "off"
         bypass_proxies = request.query.get("proxy", "").lower() == "off"
@@ -967,6 +1050,16 @@ class HLSProxyStreamingMixin:
             forced_proxy, bypass_warp
         )
         request._ps_forced_proxy = forced_proxy
+
+        # A local bridge must never ride a proxy/WARP tunnel: the far end would
+        # try to reach the other machine's loopback.
+        if (urllib.parse.urlparse(str(stream_url)).hostname or "").lower() in {"127.0.0.1", "localhost", "::1"}:
+            logger.debug("loopback target: forcing direct route")
+            bypass_warp = True
+            bypass_proxies = True
+            force_direct = True
+            forced_proxy = None
+            request._ps_forced_proxy = None
         session = None
         session_proxy = None
 
@@ -1194,6 +1287,7 @@ class HLSProxyStreamingMixin:
             # it dies. Refresh it here, with the session that fetches the
             # playlist, so the token matches this egress address.
             from extractors.dlstreams import (
+                decrypt_premium_playlist,
                 ensure_premium_playlist_url,
                 invalidate_premium_playlist_token,
                 premium_playlist_parts,
@@ -1211,6 +1305,7 @@ class HLSProxyStreamingMixin:
                         stream_url,
                         headers,
                         route_key=premium_route_key,
+                        proxy=session_proxy,
                     )
                 except Exception as _pt_exc:
                     logger.debug(
@@ -1254,9 +1349,8 @@ class HLSProxyStreamingMixin:
                 is_special_cdn,
                 HAS_CURL_CFFI,
             )
-            # Bounded read gap: a stalled CDN connection aborts in 10s instead
-            # of hanging until the total timeout (players retry well before).
-            segment_timeout = ClientTimeout(total=30, connect=10, sock_connect=10, sock_read=10)
+            # Bounded read gap: 20s allows high-bitrate 1080p50 segments (~8MB) to complete without premature timeouts.
+            segment_timeout = ClientTimeout(total=45, connect=10, sock_connect=10, sock_read=20)
 
             if use_curl_cffi:
                 logger.info(
@@ -1275,12 +1369,9 @@ class HLSProxyStreamingMixin:
                     curl_headers = prepare_curl_headers(stream_url, headers)
 
 
-                    curl_proxies = None
                     logger.debug(f"🚀 [curl_cffi] Sending headers for {stream_url[:50]}: {curl_headers}")
 
-                    curl_proxies = None
-                    if session_proxy:
-                        curl_proxies = {"http": session_proxy, "https": session_proxy}
+                    curl_proxies = _config.get_curl_proxy_map(session_proxy)
 
                     final_curl_url = final_curl_request_url(stream_url)
 
@@ -1490,6 +1581,36 @@ class HLSProxyStreamingMixin:
 
                 if resp.status not in [200, 206]:
                     if resp.status == 403:
+                        # Cloudflare can reject aiohttp's TLS fingerprint even
+                        # through WARP. Probe once with browser impersonation;
+                        # on success the host is remembered so its segments and
+                        # later manifests go straight to curl_cffi.
+                        if (
+                            HAS_CURL_CFFI
+                            and not use_curl_cffi
+                            and not is_special_cdn
+                            and not host_needs_impersonation(stream_url)
+                        ):
+                            waf_host = urllib.parse.urlsplit(stream_url).hostname or stream_url
+                            if await self._waf_impersonation_works(
+                                stream_url, headers, session_proxy, disable_ssl
+                            ):
+                                remember_impersonation_host(stream_url)
+                                logger.info(
+                                    "🕵️ WAF TLS block bypassed for %s with browser impersonation, retrying [%s]",
+                                    waf_host,
+                                    log_context(session_proxy),
+                                )
+                                return await self._proxy_stream(
+                                    request,
+                                    stream_url,
+                                    stream_headers,
+                                    bypass_warp=bypass_warp,
+                                    forced_proxy=forced_proxy,
+                                    force_direct=force_direct,
+                                    extractor_key=extractor_key,
+                                    stream_key=stream_key,
+                                )
                         # 1. Quick retry if it's a transient CDN error (e.g. Varnish cache miss with Retry-After on TikTok/live CDNs)
                         if is_hls_segment_request:
                             retry_after = resp.headers.get("Retry-After")
@@ -1553,11 +1674,13 @@ class HLSProxyStreamingMixin:
                                 status=retry_result["status"],
                                 headers=retry_headers,
                             )
-                    if resp.status == 403 and ("manifest.m3u8" in request.path or "playlist" in request.path):
+                    if resp.status in (403, 404) and ("manifest.m3u8" in request.path or "playlist" in request.path):
+                        # Expired signed manifest tokens (tim-streams, streamfree
+                        # etc.) come back as 404 too, not only 403.
                         # Premium playlist tokens are short-lived and IP-bound:
                         # drop the cached one and retry once with a fresh token
                         # before paying for a full re-extraction.
-                        if is_premium_manifest and not getattr(request, "_premium_token_retried", False):
+                        if resp.status == 403 and is_premium_manifest and not getattr(request, "_premium_token_retried", False):
                             request._premium_token_retried = True
                             invalidate_premium_playlist_token(stream_url, premium_route_key)
                             fresh_url = await ensure_premium_playlist_url(
@@ -1566,6 +1689,7 @@ class HLSProxyStreamingMixin:
                                 headers,
                                 force=True,
                                 route_key=premium_route_key,
+                                proxy=session_proxy,
                             )
                             if fresh_url != stream_url:
                                 logger.info(
@@ -1685,8 +1809,11 @@ class HLSProxyStreamingMixin:
                         "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
                         "Access-Control-Allow-Headers": "Range, Content-Type",
                     }
-                    for h in ["content-length", "content-range", "accept-ranges"]:
+                    for h in ["Content-Length", "Content-Range", "Accept-Ranges"]:
                         if h in resp.headers: response_headers[h] = resp.headers[h]
+                    # See the buffered path: keep segments uncompressed end to end.
+                    response_headers["Cache-Control"] = "no-transform"
+                    response_headers["Content-Encoding"] = "identity"
 
                     response = web.StreamResponse(status=resp.status, headers=response_headers)
                     await response.prepare(request)
@@ -1765,6 +1892,8 @@ class HLSProxyStreamingMixin:
 
                 if manifest_content:
                     logger.info(f"📄 HLS manifest detected: {stream_url}")
+                    if is_premium_manifest:
+                        manifest_content = decrypt_premium_playlist(manifest_content, stream_url)
                     proxy_base = get_public_base_url(request)
                     original_url = request.query.get("orig_url") or request.query.get("url") or request.query.get("d", "")
                     use_short_hls_urls = should_use_short_manifest_urls(
@@ -1793,6 +1922,7 @@ class HLSProxyStreamingMixin:
                         stream_key=stream_key or request.query.get("stream_key"),
                         max_res=self._request_forces_max_res(request, extractor_key, "hls"),
                         dual_video_track=dual_video_track,
+                        external_subtitles=extractor_subtitles.lookup(stream_key),
                     )
                     return web.Response(text=rewritten, headers={
                         "Content-Type": "application/vnd.apple.mpegurl",
@@ -1949,14 +2079,22 @@ class HLSProxyStreamingMixin:
                     except ValueError as exc:
                         logger.warning("DUAL video filtering failed: %s", exc)
                         return web.Response(status=502, text="Invalid DUAL fMP4 segment", headers={"Access-Control-Allow-Origin": "*"})
+                    if is_hls_segment_request and response_status == 200:
+                        segment_key = request.query.get("d", "")
+                        dual_prefetch.store(segment_key, dual_video_track, content_bytes, stream=prefetch_stream)
+                        if not is_dual_prefetch:
+                            dual_prefetch.schedule_after(segment_key, dual_video_track, self._loopback_base(request), stream=prefetch_stream)
 
                 response_headers = {}
 
                 for header in [
                     "content-type",
-                    "content-length",
-                    "content-range",
-                    "accept-ranges",
+                    # Canonical casing: Samsung AVPlay matches these names
+                    # case-sensitively and ignores lowercase Content-Range,
+                    # so non-faststart MP4s never seek to their moov box.
+                    "Content-Length",
+                    "Content-Range",
+                    "Accept-Ranges",
                     "last-modified",
                     "etag",
                 ]:
@@ -2024,6 +2162,12 @@ class HLSProxyStreamingMixin:
                 set_response_header(
                     response_headers, "Content-Length", str(len(content_bytes))
                 )
+                # The reverse proxy (Traefik gzip) compresses full responses and
+                # Cloudflare caches that copy, then answers Range requests with
+                # the compressed size in Content-Range, truncating init segments.
+                # Traefik skips responses that already declare an encoding.
+                set_response_header(response_headers, "Cache-Control", "no-transform")
+                set_response_header(response_headers, "Content-Encoding", "identity")
 
                 if coalesce_future is not None and response_status == 200:
                     coalesce_future.set_result(
@@ -2740,8 +2884,8 @@ class HLSProxyStreamingMixin:
             fetch_elapsed = time.monotonic() - fetch_started_at
 
             if init_content and init_cache_key and cached_init is None:
-                if len(init_cache) > 50:
-                    init_cache.clear()
+                if len(init_cache) >= 12:
+                    init_cache.pop(next(iter(init_cache)), None)
                 init_cache[init_cache_key] = init_content
 
             if init_content is None and init_url and not skip_init:
@@ -2792,15 +2936,19 @@ class HLSProxyStreamingMixin:
                 # Decrypt in thread pool to avoid blocking event loop
                 loop = asyncio.get_event_loop()
                 decrypt_started_at = time.monotonic()
-                combined_content = await loop.run_in_executor(
-                    _CLEARKEY_EXECUTOR,
-                    decrypt_segment,
-                    init_content,
-                    segment_content,
-                    key_id,
-                    key,
-                    skip_init,
-                )
+                # Weight the budget by the real size: 4K chunks queue while
+                # 1080p ones still run in parallel.
+                size = len(segment_content) + (len(init_content) if init_content else 0)
+                async with self._drm_slot(size):
+                    combined_content = await loop.run_in_executor(
+                        _CLEARKEY_EXECUTOR,
+                        decrypt_segment,
+                        init_content,
+                        segment_content,
+                        key_id,
+                        key,
+                        skip_init,
+                    )
                 decrypt_elapsed = time.monotonic() - decrypt_started_at
 
             # Serve raw decrypted fMP4.  DASH uses `.m4s` for both tracks, so

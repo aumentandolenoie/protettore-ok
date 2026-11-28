@@ -9,10 +9,11 @@ import threading
 import services.proxy_shared as _shared
 from services import wg_tunnels
 from services import tor_proxy
+from services import ram
 from services.updater import check_update_info, apply_self_update, can_self_update, is_newer_version
 from services.proxy_shared import (
-    logger, web, APP_VERSION, admin_guard,
-    check_password, get_client_ip, PlaylistBuilder, ClientSession, ClientTimeout,
+    logger, web, APP_VERSION, admin_guard, api_guard,
+    check_password, check_admin_password, get_client_ip, PlaylistBuilder, ClientSession, ClientTimeout,
     TCPConnector, API_PASSWORD,
     get_public_base_url,
 )
@@ -23,6 +24,7 @@ from config import (
     reload_config,
     clear_proxy_affinity,
     get_system_stats,
+    ADMIN_PASSWORD,
 )
 
 # Background speedtest job state (single run at a time; polled by the panel).
@@ -49,6 +51,19 @@ _PROXY_ENV_KEYS = (
     "SOCKS_PROXY", "socks_proxy",
     "NO_PROXY", "no_proxy",
 )
+
+
+def _js_literal(value) -> str:
+    """Embed a Python string as a JS literal inside a <script> block."""
+    return json.dumps(value or "").replace("<", "\\u003c")
+
+
+def _safe_next_path(request, default="/admin") -> str:
+    """Only allow same-site absolute paths as post-login redirects."""
+    next_path = request.query.get("next", "")
+    if next_path.startswith("/") and not next_path.startswith("//") and "\\" not in next_path:
+        return next_path
+    return default
 
 
 
@@ -138,6 +153,8 @@ class HLSProxyPagesMixin:
 
     async def handle_root(self, request):
         """Serve la pagina principale index.html."""
+        if config_store.home_page_disabled():
+            return web.Response(status=404, text="404: Not Found", headers={"Cache-Control": "no-store"})
         try:
             # Refresh version on each page load
             await self._refresh_latest_version()
@@ -250,6 +267,8 @@ class HLSProxyPagesMixin:
 
     async def handle_url_generator(self, request):
         """Serve la pagina web per generare URL proxy ed extractor."""
+        if not check_password(request):
+            raise web.HTTPFound('/admin/login?next=' + urllib.parse.quote(request.path))
         try:
             html_content = self._read_template("url_generator.html")
             is_outdated = is_newer_version(self.latest_version, APP_VERSION)
@@ -257,9 +276,10 @@ class HLSProxyPagesMixin:
             html_content = html_content.replace("{{APP_VERSION}}", APP_VERSION)
             html_content = html_content.replace("{{LATEST_VERSION}}", self.latest_version)
             html_content = html_content.replace("{{VERSION_STATUS_CLASS}}", version_status_class)
+            html_content = html_content.replace("{{API_PASSWORD}}", _js_literal(API_PASSWORD))
             self.warp_status = await self.get_warp_status()
             html_content = html_content.replace("{{WARP_STATUS}}", self.warp_status)
-            return web.Response(text=html_content, content_type="text/html")
+            return web.Response(text=html_content, content_type="text/html", headers={"Cache-Control": "no-store"})
         except Exception as e:
             logger.error(f"Unable to load 'url_generator.html': {e}")
             return web.Response(
@@ -270,6 +290,8 @@ class HLSProxyPagesMixin:
 
     async def handle_builder(self, request):
         """Gestisce l'interfaccia web del playlist builder."""
+        if not check_password(request):
+            raise web.HTTPFound('/admin/login?next=' + urllib.parse.quote(request.path))
         try:
             html_content = self._read_template("builder.html")
             is_outdated = is_newer_version(self.latest_version, APP_VERSION)
@@ -277,9 +299,10 @@ class HLSProxyPagesMixin:
             html_content = html_content.replace("{{APP_VERSION}}", APP_VERSION)
             html_content = html_content.replace("{{LATEST_VERSION}}", self.latest_version)
             html_content = html_content.replace("{{VERSION_STATUS_CLASS}}", version_status_class)
+            html_content = html_content.replace("{{API_PASSWORD}}", _js_literal(API_PASSWORD))
             self.warp_status = await self.get_warp_status()
             html_content = html_content.replace("{{WARP_STATUS}}", self.warp_status)
-            return web.Response(text=html_content, content_type="text/html")
+            return web.Response(text=html_content, content_type="text/html", headers={"Cache-Control": "no-store"})
         except Exception as e:
             logger.error(f"❌ Critical error: unable to load 'builder.html': {e}")
             return web.Response(
@@ -559,7 +582,7 @@ class HLSProxyPagesMixin:
             logger.error(f"❌ Error generating URLs: {e}")
             return web.Response(text=str(e), status=500)
 
-    @admin_guard
+    @api_guard
     async def handle_proxy_ip(self, request):
         """Restituisce l'indirizzo IP pubblico reale del server (connessione diretta)."""
 
@@ -580,8 +603,8 @@ class HLSProxyPagesMixin:
             return web.Response(text=err_msg, status=500)
 
     async def handle_admin(self, request):
-        if not check_password(request):
-            raise web.HTTPFound('/admin/login')
+        if not check_admin_password(request):
+            raise web.HTTPFound('/admin/login?next=/admin')
         try:
             html = self._read_template("admin.html")
             html = html.replace("{{APP_VERSION}}", APP_VERSION)
@@ -592,8 +615,10 @@ class HLSProxyPagesMixin:
             return web.Response(text="Admin page error", status=500)
 
     async def handle_admin_login(self, request):
-        if check_password(request):
-            raise web.HTTPFound('/admin')
+        next_path = _safe_next_path(request)
+        is_admin_page = next_path == '/admin' or next_path.startswith('/admin/')
+        if check_admin_password(request) or (not is_admin_page and check_password(request)):
+            raise web.HTTPFound(next_path)
         html = self._read_template("admin_login.html")
         return web.Response(text=html, content_type="text/html")
 
@@ -605,12 +630,28 @@ class HLSProxyPagesMixin:
             return web.json_response({"error": "Invalid JSON"}, status=400)
         if not isinstance(data, dict):
             return web.json_response({"error": "Invalid payload"}, status=400)
-        password = str(data.get("password") or "")
-        if API_PASSWORD and not hmac.compare_digest(password.encode(), API_PASSWORD.encode()):
+
+        password = str(data.get("password") or "").encode()
+        admin_pw = (ADMIN_PASSWORD or API_PASSWORD or "").encode()
+        api_pw = (API_PASSWORD or "").encode()
+
+        if admin_pw and hmac.compare_digest(password, admin_pw):
+            scope = "admin"
+        elif api_pw and hmac.compare_digest(password, api_pw):
+            scope = "api"
+        elif not admin_pw and not api_pw:
+            scope = "open"
+        else:
             return web.json_response({"error": "Invalid password"}, status=401)
-        resp = web.json_response({"ok": True})
-        if API_PASSWORD:
-            resp.set_cookie("admin_token", API_PASSWORD, httponly=True, samesite="lax", max_age=86400 * 30, path="/")
+
+        resp = web.json_response({"ok": True, "scope": scope})
+        if scope in ("admin", "api"):
+            # Signed session instead of the password itself, so a stolen cookie never reveals it.
+            from services.secure_state import seal_state
+            token = seal_state({"scope": scope}, "admin-cookie", 86400 * 30)
+            # `secure` only over https: self-hosted installs open the admin at http://localhost.
+            https = request.secure or request.headers.get("X-Forwarded-Proto", "").lower() == "https"
+            resp.set_cookie("admin_token", token, httponly=True, secure=https, samesite="lax", max_age=86400 * 30, path="/")
         return resp
 
     async def handle_admin_logout(self, request):
@@ -621,13 +662,20 @@ class HLSProxyPagesMixin:
     @admin_guard
     async def handle_admin_api_get(self, request):
         config = config_store.get_all()
+        config["cloudflared_token_configured"] = bool(config.pop("cloudflared_token", ""))
         config["api_password_configured"] = bool(API_PASSWORD)
+        config["admin_password_configured"] = bool(ADMIN_PASSWORD)
+        raw_home_env = os.environ.get("DISABLE_HOME_PAGE")
+        config["disable_home_page_env"] = bool(raw_home_env is not None and raw_home_env.strip())
+        config["disable_home_page_effective"] = config_store.home_page_disabled()
         config["app_version"] = APP_VERSION
         config["warp_status"] = await self.get_warp_status()
         config["warp_ip"] = getattr(self, '_warp_ip', '')
         config["available_extractors"] = self._get_available_extractors()
         config["system_stats"] = get_system_stats()
         config["active_streams"] = _shared.get_active_streams()
+        from services.proxy_extractor import extractor_activity
+        config["extractor_activity"] = extractor_activity()
         return web.json_response(config)
 
     def _get_available_extractors(self):
@@ -654,6 +702,7 @@ class HLSProxyPagesMixin:
             "global_proxies", "transport_routes", "extractor_proxies",
             "warp_off_extractors", "proxy_off_extractors", "warp_exclude_domains_custom", "proxy_exclude_domains",
             "max_res_extractors", "max_res_mpd", "max_res_hls",
+            "disable_home_page",
             "dvr_enabled",
             "max_recording_duration", "recordings_retention_days",
             "proxy_test_timeout", "proxy_test_concurrency",
@@ -881,6 +930,37 @@ class HLSProxyPagesMixin:
             "error": _EXTRACTOR_TEST_STATE["error"],
         })
 
+    # Extractors that launch a browser (Turnstile solver) and can exhaust the RAM
+    # of small instances during the bulk test. vixsrc (FlareSolverr) is not listed
+    # here: it is already protected by the dynamic available-RAM check.
+    _BROWSER_TEST_EXTRACTORS = frozenset({"sportsonline", "dlstreams"})
+
+    @classmethod
+    def _extractor_test_limits(cls, configured: dict) -> tuple[int, list[str]]:
+        """Concurrency and skipped extractors for the bulk test (RAM aware)."""
+        try:
+            total_gb = ram.total_bytes() / (1024 ** 3)
+        except Exception:
+            total_gb = 4.0
+        if not total_gb:
+            total_gb = 4.0
+        if total_gb < 2.0:
+            skipped = sorted(name for name in configured if name in cls._BROWSER_TEST_EXTRACTORS)
+            logger.warning(
+                "Extractor test: %.1f GB RAM detected, running sequentially and "
+                "skipping browser-based extractors: %s",
+                total_gb,
+                ", ".join(skipped) or "-",
+            )
+            return 1, skipped
+        if total_gb < 4.0:
+            logger.warning(
+                "Extractor test: %.1f GB RAM detected, running with concurrency 2",
+                total_gb,
+            )
+            return 2, []
+        return 5, []
+
     async def _run_extractor_test_job(self, headers):
         from extractors.test_urls import REMOTE_TEST_URLS_URL
 
@@ -905,8 +985,12 @@ class HLSProxyPagesMixin:
 
             configured = {k: u for k, u in urls.items() if u}
             skipped = sorted(k for k, u in urls.items() if not u)
+            limit, low_memory_skipped = self._extractor_test_limits(configured)
+            for name in low_memory_skipped:
+                configured.pop(name, None)
+            skipped = sorted(set(skipped) | set(low_memory_skipped))
             results = []
-            sem = asyncio.Semaphore(5)
+            sem = asyncio.Semaphore(limit)
 
             async def _test(name, url):
                 async with sem:

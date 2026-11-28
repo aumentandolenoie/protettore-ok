@@ -1,4 +1,5 @@
 """Build and package EasyProxy standalone Windows distribution."""
+import hashlib
 import os
 import shutil
 import subprocess
@@ -17,6 +18,8 @@ FLARESOLVERR_DIR = ROOT_DIR / "flaresolverr"
 WIREPROXY_URL = "https://github.com/windtf/wireproxy/releases/download/v1.1.3/wireproxy_windows_amd64.tar.gz"
 TOR_BUNDLE_URL = "https://archive.torproject.org/tor-package-archive/torbrowser/14.0.9/tor-expert-bundle-windows-x86_64-14.0.9.tar.gz"
 FLARESOLVERR_RELEASE_URL = "https://github.com/FlareSolverr/FlareSolverr/releases/download/v3.5.2/flaresolverr_windows_x64.zip"
+CLOUDFLARED_URL = "https://github.com/cloudflare/cloudflared/releases/download/2026.11.2/cloudflared-windows-amd64.exe"
+CLOUDFLARED_SHA256 = "555b46c85582461d189cac30d14ad05480d612613801be9f110b8ce08c5b2113"
 
 
 def download_file(url: str, dest: Path) -> None:
@@ -71,6 +74,17 @@ def prepare_binaries() -> None:
                     tar.extract(member, path=DATA_DIR)
         archive.unlink(missing_ok=True)
         print("Extracted torclient.exe, lyrebird.exe, geoip")
+
+    cloudflared_exe = BIN_DIR / "cloudflared.exe"
+    if not cloudflared_exe.is_file():
+        temp_cf = BIN_DIR / "cloudflared.exe.tmp"
+        download_file(CLOUDFLARED_URL, temp_cf)
+        actual_sha = hashlib.sha256(temp_cf.read_bytes()).hexdigest().lower()
+        if actual_sha != CLOUDFLARED_SHA256:
+            temp_cf.unlink(missing_ok=True)
+            raise RuntimeError(f"cloudflared.exe SHA256 mismatch: {actual_sha}")
+        temp_cf.replace(cloudflared_exe)
+        print("Downloaded cloudflared.exe")
 
 
 def prepare_flaresolverr() -> None:
@@ -155,7 +169,32 @@ def prepare_flaresolverr() -> None:
     print("Patched FlareSolverr ready.")
 
 
+def ensure_node_modules() -> None:
+    """PPV/NTV runners import happy-dom; easyproxy.spec bundles node_modules."""
+    node = shutil.which("node") or next(
+        (str(p) for p in (BIN_DIR / "node.exe", ROOT_DIR / "node.exe") if p.is_file()), None
+    )
+    if not node:
+        print("WARNING: node not found. Install Node.js or place node.exe in bin/, "
+              "otherwise PPV/NTV extraction will fail in the exe.")
+
+    marker = ROOT_DIR / "node_modules" / "happy-dom" / "package.json"
+    if marker.exists():
+        print("happy-dom already installed.")
+        return
+    npm = shutil.which("npm")
+    if not npm:
+        print("WARNING: npm not found. Install Node.js and run "
+              "'npm install --no-save happy-dom@20.10.6' before building, "
+              "otherwise PPV/NTV extraction will fail in the exe.")
+        return
+    print("Installing happy-dom for the PPV/NTV runners...")
+    subprocess.run([npm, "install", "--no-save", "happy-dom@20.10.6"],
+                   cwd=ROOT_DIR, check=True)
+
+
 def build_easyproxy_exe() -> None:
+    ensure_node_modules()
     print("Building EasyProxy.exe with PyInstaller...")
     subprocess.run(
         [sys.executable, "-m", "PyInstaller", "easyproxy.spec", "--clean", "-y"],

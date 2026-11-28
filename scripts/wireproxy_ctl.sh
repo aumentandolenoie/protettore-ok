@@ -79,7 +79,11 @@ start_wireproxy() {
         return 1
     fi
 
-    : > "$LOG_FILE" 2>/dev/null || true
+    # Keep the previous run's tail (crash diagnostics) instead of truncating.
+    if [ -s "$LOG_FILE" ]; then
+        tail -c 200000 "$LOG_FILE" > "${LOG_FILE}.prev" 2>/dev/null || true
+    fi
+    printf '=== wireproxy start %s ===\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" >> "$LOG_FILE"
     "$WIREPROXY_BIN" -c "$WIREPROXY_CONFIG" >>"$LOG_FILE" 2>&1 &
     pid=$!
     printf '%s\n' "$pid" > "$PID_FILE"
@@ -101,6 +105,12 @@ stop_wireproxy() {
         sleep 1
         i=$((i + 1))
     done
+
+    if pid_is_wireproxy "$pid"; then
+        echo "wireproxy still alive after TERM; killing it." >&2
+        kill -KILL "$pid" 2>/dev/null || true
+        sleep 1
+    fi
 
     if pid_is_wireproxy "$pid"; then
         echo "wireproxy did not stop within 10 seconds." >&2
@@ -189,7 +199,7 @@ case "${1:-status}" in
         stop_wireproxy
         ;;
     restart)
-        stop_wireproxy
+        stop_wireproxy || true
         start_wireproxy
         ;;
     probe)

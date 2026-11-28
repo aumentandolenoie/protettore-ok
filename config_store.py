@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import sys
 import logging
 import threading
@@ -22,6 +23,18 @@ _CONFIG_FILE = os.path.join(_CONFIG_DIR, "config.json")
 # Public alias: tunnel profiles and other persistent files live beside config.json.
 CONFIG_DIR = _CONFIG_DIR
 DEFAULT_RECORDINGS_DIR = os.path.join(_CONFIG_DIR, "recordings")
+
+_WINDOWS_ABS_RE = re.compile(r"^[A-Za-z]:[\\/]")
+
+
+def portable_recordings_dir(value, default=None, os_name=None):
+    """A Windows absolute path is unusable when ./data is mounted in Linux."""
+    os_name = os.name if os_name is None else os_name
+    text = str(value or "").strip()
+    fallback = default or DEFAULT_RECORDINGS_DIR
+    if os_name != "nt" and _WINDOWS_ABS_RE.match(text):
+        return fallback
+    return text or fallback
 
 DEFAULT_CONFIG = {
     "enable_warp": False,
@@ -57,9 +70,11 @@ DEFAULT_CONFIG = {
     # Preferred exit country; the app picks a relay there and pins its fingerprint.
     "tor_exit_country": "",
     "extractor_proxies": {},
-    # Cinejoy's gateway rejects Cloudflare WARP egress (HTTP 403). Keep its
-    # resolver direct unless the user explicitly supplies another proxy route.
-    "warp_off_extractors": ["cinejoy"],
+    # Sportsonline's player serves a Cloudflare Turnstile-gated variant to WARP
+    # egress IPs, so keep that resolver direct. Cinejoy's gateway and its video
+    # CDNs both work through WARP (the CDNs can 404 some datacenter ranges).
+    # PPV's CDN rejects WARP egress with HTTP 403; keep its resolver direct.
+    "warp_off_extractors": ["sportsonline", "ppv", "htsport"],
     "proxy_off_extractors": [],
     "proxy_exclude_domains": [],
     # Force the highest video variant (no adaptive bitrate). Can be enabled per
@@ -68,6 +83,7 @@ DEFAULT_CONFIG = {
     "max_res_extractors": [],
     "max_res_mpd": False,
     "max_res_hls": False,
+    "disable_home_page": None,
     "dvr_enabled": False,
     "recordings_dir": DEFAULT_RECORDINGS_DIR,
     "max_recording_duration": 28800,
@@ -75,6 +91,12 @@ DEFAULT_CONFIG = {
     "proxy_test_timeout": 10,
     "proxy_test_concurrency": None,
     "log_level": "WARNING",
+    "cloudflared_mode": "quick",
+    "cloudflared_token": "",
+    "cloudflared_config_path": "",
+    "cloudflared_hostname": "",
+    "cloudflared_protocol": "http2",
+    "cloudflared_auto_start": False,
 }
 
 _lock = threading.RLock()
@@ -87,7 +109,7 @@ def _load():
         os.makedirs(_CONFIG_DIR, exist_ok=True)
         if os.path.exists(_CONFIG_FILE):
             try:
-                with open(_CONFIG_FILE, "r", encoding="utf-8") as f:
+                with open(_CONFIG_FILE, "r", encoding="utf-8-sig") as f:
                     data = json.load(f)
                 merged = dict(DEFAULT_CONFIG)
                 merged.update(data)
@@ -98,6 +120,8 @@ def _load():
                         if item not in combined:
                             combined.append(item)
                     merged["warp_exclude_domains"] = combined
+                # Fix the path in memory only: Windows keeps writing its own value.
+                merged["recordings_dir"] = portable_recordings_dir(merged.get("recordings_dir"))
                 _config_data = merged
                 logger.debug("Loaded config from %s", _CONFIG_FILE)
                 return
@@ -142,6 +166,18 @@ def set(key, value):
             _load()
         _config_data[key] = value
         _save()
+
+
+def home_page_disabled() -> bool:
+    """Public home page 404 switch: the admin value wins, DISABLE_HOME_PAGE is
+    only the default while the stored admin value is unset (None)."""
+    stored = get("disable_home_page", None)
+    if stored is not None:
+        return bool(stored)
+    raw = os.environ.get("DISABLE_HOME_PAGE")
+    if raw is not None and raw.strip():
+        return raw.strip().lower() in {"1", "true", "yes", "on"}
+    return False
 
 
 def get_all():

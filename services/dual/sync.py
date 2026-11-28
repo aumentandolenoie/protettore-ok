@@ -102,9 +102,24 @@ class SyncEngine:
     LINEAR_MIN_CORRELATION = 0.75
     SYNC_MAX_DEVIATION = 0.25
     SYNC_MAX_LAG_SECONDS = 20
+    # Last-resort search window: editions that differ by an intro/logo of
+    # 10-60s keep a constant offset the 15s probes cannot reach.
+    SYNC_WIDE_SEARCH_SECONDS = 60
+    # Longer probes and a lower per-sample floor: ITA-vs-original envelopes
+    # correlate weakly, but random peaks never agree within SYNC_MAX_DEVIATION
+    # across a 120s window, so the >=60% agreement rule stays the safeguard.
+    SYNC_WIDE_SAMPLE_SECONDS = 30
+    SYNC_WIDE_MIN_CORRELATION = 0.50
+    SYNC_WIDE_PROBES = 8
     LINEAR_MAX_DEVIATION = 0.10
     MAX_RATE_DELTA = 0.002
     MAX_END_DEVIATION = 1.5
+    # A "constant" pair whose samples spread this much may really be drifting
+    # (e.g. 40 ppm = 0.23s over 95 min): a single offset then leaves the two
+    # ends of the film audibly out of sync. Prefer the line when it fits.
+    DRIFT_MIN_DEVIATION = 0.08
+    DRIFT_MAX_DEVIATION = 0.03
+    DRIFT_MIN_SPAN = 0.3
     _host_gates: dict[str, "_AdaptiveHostGate"] = {}
 
     def __init__(self, audio: AudioStore, offsets: RemoteOffsetStore, proxy: str = ""):
@@ -517,7 +532,8 @@ class SyncEngine:
             available += metadata["durs"][item]
             if available >= local_seek + sample_seconds + 5:
                 break
-        lines = ["#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-PLAYLIST-TYPE:VOD",
+        init_url = str(metadata.get("init") or "")
+        lines = ["#EXTM3U", f"#EXT-X-VERSION:{7 if init_url else 3}", "#EXT-X-PLAYLIST-TYPE:VOD",
                  f"#EXT-X-TARGETDURATION:{int(max(metadata['durs'][item] for item in selected)) + 1}"]
         key_bytes = self.audio.key_bytes(hid)
         if key_bytes:
@@ -525,6 +541,11 @@ class SyncEngine:
             lines.append(f'#EXT-X-KEY:METHOD=AES-128,URI="audio.key"{iv}')
             (directory / "audio.key").write_bytes(key_bytes)
         downloads = []
+        if init_url:
+            downloads.append(self._download(
+                init_url, directory / "audio-init.mp4", metadata.get("headers") or {}
+            ))
+            lines.append('#EXT-X-MAP:URI="audio-init.mp4"')
         for number, item in enumerate(selected):
             name = f"audio-{number}.ts"
             downloads.append(self._download(
@@ -718,6 +739,9 @@ class SyncEngine:
                 "deviation": deviation,
                 "sync_mode": "constant",
             })
+            result.update(cls._drift_refinement(
+                deviation, measurements, video_duration, audio_duration, video_start_time
+            ) or {})
             return result
         if len(valid) < 3:
             return result
@@ -726,14 +750,35 @@ class SyncEngine:
         deviation = max(abs(float(item["offset"]) - median_offset) for item in valid)
         result["deviation"] = deviation
 
+        linear = cls._linear_fit(valid, video_duration, audio_duration)
+        if linear is None:
+            return result
+        result.update({
+            "candidate_rate": linear["rate"],
+            "linear_deviation": linear["deviation"],
+            "drift_per_hour": (linear["rate"] - 1.0) * 3600.0,
+            "end_deviation": linear["end_deviation"],
+        })
+        if not linear["ok"]:
+            return result
+
+        result.update(cls._linear_result(linear, video_start_time))
+        return result
+
+    @classmethod
+    def _linear_fit(
+        cls,
+        valid: list[dict],
+        video_duration: float,
+        audio_duration: float,
+    ) -> dict | None:
+        """Least-squares line through the offsets; ``ok`` when it is a safe drift."""
         linear_valid = [
             item for item in valid
             if float(item.get("correlation") or 0.0) >= cls.LINEAR_MIN_CORRELATION
         ]
-        result["deviation"] = deviation
         if len(linear_valid) < 3:
-            return result
-
+            return None
         positions = [float(item["position"]) for item in linear_valid]
         offsets = [float(item["offset"]) for item in linear_valid]
         mean_position = statistics.mean(positions)
@@ -741,8 +786,9 @@ class SyncEngine:
         denominator = sum(
             (position - mean_position) ** 2 for position in positions
         )
-        if denominator <= 0 or max(positions) - min(positions) < 60.0:
-            return result
+        span = max(positions) - min(positions)
+        if denominator <= 0 or span < 60.0:
+            return None
 
         slope = sum(
             (position - mean_position) * (offset - mean_offset)
@@ -757,28 +803,62 @@ class SyncEngine:
         end_deviation = abs(
             intercept + rate * video_duration - audio_duration
         )
-        result.update({
-            "candidate_rate": rate,
-            "linear_deviation": linear_deviation,
-            "drift_per_hour": slope * 3600.0,
-            "end_deviation": end_deviation,
-        })
-        if (
-            abs(rate - 1.0) > cls.MAX_RATE_DELTA
-            or linear_deviation > cls.LINEAR_MAX_DEVIATION
-            or end_deviation > cls.MAX_END_DEVIATION
-        ):
-            return result
-
-        result.update({
-            "status": "ok",
-            "offset": round(-intercept + video_start_time, 3),
-            "rate": round(rate, 9),
-            "sync_mode": "linear",
-            "confidence": min(float(item["correlation"]) for item in linear_valid),
+        return {
+            "rate": rate,
+            "intercept": intercept,
             "deviation": linear_deviation,
-        })
-        return result
+            "end_deviation": end_deviation,
+            "span": span,
+            "confidence": min(float(item["correlation"]) for item in linear_valid),
+            "ok": not (
+                abs(rate - 1.0) > cls.MAX_RATE_DELTA
+                or linear_deviation > cls.LINEAR_MAX_DEVIATION
+                or end_deviation > cls.MAX_END_DEVIATION
+            ),
+        }
+
+    @staticmethod
+    def _linear_result(linear: dict, video_start_time: float) -> dict:
+        return {
+            "status": "ok",
+            "offset": round(-linear["intercept"] + video_start_time, 3),
+            "rate": round(linear["rate"], 9),
+            "sync_mode": "linear",
+            "confidence": linear["confidence"],
+            "deviation": linear["deviation"],
+        }
+
+    @classmethod
+    def _drift_refinement(
+        cls,
+        deviation: float,
+        measurements: list[dict],
+        video_duration: float,
+        audio_duration: float,
+        video_start_time: float = 0.0,
+    ) -> dict | None:
+        """Replace an accepted but spread-out constant offset with its drift line.
+
+        Only when the samples cover a good part of the film and sit on the
+        line much better than on the constant; otherwise the constant stays.
+        """
+        if deviation < cls.DRIFT_MIN_DEVIATION:
+            return None
+        valid = [
+            item for item in measurements
+            if item and float(item.get("correlation") or 0.0) >= cls.SYNC_MIN_CORRELATION
+        ]
+        linear = cls._linear_fit(valid, video_duration, audio_duration)
+        # No end-of-film check here: the constant offset is already accepted,
+        # and editions often differ only by trimmed credits (different lengths).
+        if (
+            linear is None
+            or abs(linear["rate"] - 1.0) > cls.MAX_RATE_DELTA
+            or linear["deviation"] > cls.DRIFT_MAX_DEVIATION
+            or linear["span"] < cls.DRIFT_MIN_SPAN * video_duration
+        ):
+            return None
+        return cls._linear_result(linear, video_start_time)
 
     async def measure(self, payload: dict):
         # Each request gets isolated mutable state, so DUAL syncs can run
@@ -811,6 +891,18 @@ class SyncEngine:
 
     async def _measure(self, payload: dict):
         self._downloaded_bytes = 0
+        timing_started = time.monotonic()
+        timing_last = [timing_started]
+
+        def mark(label: str, **extra) -> None:
+            now = time.monotonic()
+            suffix = "".join(f" {key}={value}" for key, value in extra.items())
+            logger.info(
+                "[DUAL] timing %s +%.2fs total=%.2fs%s",
+                label, now - timing_last[0], now - timing_started, suffix,
+            )
+            timing_last[0] = now
+
         media_key = str(payload.get("media_key") or "")
         resolution = int(payload.get("resolution") or 0)
         video_url = str(payload.get("video_url") or "")
@@ -858,8 +950,12 @@ class SyncEngine:
             bool(reference_audio_url),
         )
         video_start_time = 0.0
-        if reference_audio_url:
+        # A muxed reference is the video's own audio: it already shares the
+        # video timeline, so the start-time correction (meant for a video-only
+        # stream with a separate audio rendition) would push the audio late.
+        if reference_audio_url and not validate_muxed_reference:
             video_start_time = await self._media_start_time(video_url, video_headers)
+        mark("sync.video_entries")
         reference_duration = video_duration
         reference_entries = []
         if reference_audio_url:
@@ -876,25 +972,32 @@ class SyncEngine:
                     video_duration,
                     reference_duration,
                 )
+        mark("sync.reference_entries")
         audio_duration = sum(metadata["durs"])
         reference_matches_video = None
         measurements = []
 
-        async def collect_one(position: float, index: int, batch: str):
+        async def collect_one(position: float, index: int, batch: str, wide: float = 0.0):
+            sample_seconds = self.SYNC_WIDE_SAMPLE_SECONDS if wide else self.sample_seconds
+            # wide > 0: decode a longer audio window around the probe so an
+            # offset up to +-wide seconds still overlaps the reference sample.
+            audio_start = max(0.0, position - wide)
+            shift = position - audio_start
             video_dir = root / f"{batch}-video-{index}"
             audio_dir = root / f"{batch}-audio-{index}"
             video_dir.mkdir(), audio_dir.mkdir()
             if reference_audio_url:
                 reference_task = self._decode_reference_audio(
-                    reference_audio_url, video_headers, position, video_dir
+                    reference_audio_url, video_headers, position, video_dir, sample_seconds
                 )
             else:
                 reference_task = self._decode_video(
-                    video_url, video_headers, position, video_dir
+                    video_url, video_headers, position, video_dir, sample_seconds
                 )
+            audio_seconds = sample_seconds + shift + wide
             reference_result, audio_result = await self._gather_strict(
                 reference_task,
-                self._decode_audio(audio_hid, position, audio_dir),
+                self._decode_audio(audio_hid, audio_start, audio_dir, sample_seconds=audio_seconds),
             )
             reference_playlist, reference_seek, _ = reference_result
             audio_playlist, audio_seek, _ = audio_result
@@ -905,13 +1008,13 @@ class SyncEngine:
                     reference_playlist,
                     reference_seek,
                     video_pcm,
-                    sample_seconds=self.sample_seconds,
+                    sample_seconds=sample_seconds,
                 ),
                 self._pcm(
                     audio_playlist,
                     audio_seek,
                     audio_pcm,
-                    sample_seconds=self.sample_seconds,
+                    sample_seconds=audio_seconds,
                 ),
                 return_exceptions=True,
             )
@@ -929,21 +1032,30 @@ class SyncEngine:
                 self._lag,
                 video_envelope,
                 audio_envelope,
-                self.SYNC_MAX_LAG_SECONDS,
+                int(math.ceil(shift + wide)) if wide else self.SYNC_MAX_LAG_SECONDS,
             )
-            return {"position": position, "lag": lag, "offset": lag, "correlation": correlation}
+            offset = round(lag - shift, 3)
+            return {"position": position, "lag": offset, "offset": offset, "correlation": correlation}
 
-        async def collect_batch(positions, batch: str = "main", accept_early: bool = False):
+        async def collect_batch(
+            positions,
+            batch: str = "main",
+            accept_early: bool = False,
+            wide: float = 0.0,
+            sink: list | None = None,
+            accept_minimum: float = 0.65,
+        ):
             """Run every probe in parallel and stop as soon as they agree."""
+            measurements_out = measurements if sink is None else sink
             tasks = [
-                asyncio.ensure_future(collect_one(position, index, batch))
+                asyncio.ensure_future(collect_one(position, index, batch, wide))
                 for index, position in enumerate(positions)
             ]
             failures: list[BaseException] = []
             try:
                 for completed in asyncio.as_completed(tasks):
                     try:
-                        measurements.append(await completed)
+                        measurements_out.append(await completed)
                     except asyncio.CancelledError:
                         raise
                     except BaseException as exc:
@@ -955,7 +1067,7 @@ class SyncEngine:
                         )
                         continue
                     if accept_early:
-                        constant = self._constant_candidate(measurements, minimum=0.65)
+                        constant = self._constant_candidate(measurements_out, minimum=accept_minimum)
                         if constant is not None:
                             return constant
             finally:
@@ -963,7 +1075,7 @@ class SyncEngine:
                     if not task.done():
                         task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
-            if failures and len(measurements) < 3:
+            if failures and len(measurements_out) < 3:
                 raise failures[0]
             return None
 
@@ -1142,6 +1254,7 @@ class SyncEngine:
             )
             constant = await collect_batch(all_positions, "main", accept_early=True)
             logger.info("[DUAL] sync samples complete count=%d", len(measurements))
+            mark("sync.fast_samples", count=len(measurements), accepted=constant is not None)
             if constant is not None:
                 measured, deviation, confidence = constant
                 result = {
@@ -1155,11 +1268,15 @@ class SyncEngine:
                     "audio_duration": audio_duration,
                     "measurements": measurements,
                 }
+                result.update(self._drift_refinement(
+                    deviation, measurements, video_duration, audio_duration, video_start_time
+                ) or {})
                 if reference_audio_url:
                     result["video_start_time"] = round(video_start_time, 3)
                 if validate_muxed_reference:
                     result["reference_matches_video"] = bool(reference_matches_video)
                 result["cache_key"] = cache_key
+                mark("sync.total")
                 return result
 
             result = self._measurement_result(
@@ -1186,18 +1303,62 @@ class SyncEngine:
                     "[DUAL] sync linear samples complete count=%d",
                     len(linear_measurements),
                 )
+                mark("sync.linear_samples", count=len(linear_measurements))
 
-        if result["status"] != "ok" and linear_measurements:
-            linear_result = self._measurement_result(
-                video_duration,
-                audio_duration,
-                linear_measurements,
-                video_start_time,
-            )
-            if linear_result["status"] == "ok":
-                result = linear_result
-            else:
-                result["linear_measurements"] = linear_measurements
+            if result["status"] != "ok" and linear_measurements:
+                linear_result = self._measurement_result(
+                    video_duration,
+                    audio_duration,
+                    linear_measurements,
+                    video_start_time,
+                )
+                if linear_result["status"] == "ok":
+                    result = linear_result
+                else:
+                    result["linear_measurements"] = linear_measurements
+
+            if result["status"] != "ok":
+                wide = float(self.SYNC_WIDE_SEARCH_SECONDS)
+                probes = self.SYNC_WIDE_PROBES
+                wide_positions = sorted({common * k / (probes + 1) for k in range(1, probes + 1)})
+                logger.info(
+                    "[DUAL] sync sampling wide positions=%s window=+-%.0fs",
+                    ",".join(f"{position:.1f}" for position in wide_positions),
+                    wide,
+                )
+                wide_measurements: list[dict] = []
+                try:
+                    await collect_batch(
+                        wide_positions,
+                        "wide",
+                        accept_early=True,
+                        wide=wide,
+                        sink=wide_measurements,
+                        accept_minimum=self.SYNC_WIDE_MIN_CORRELATION,
+                    )
+                except Exception as exc:
+                    # Keep the earlier rejection; a failed last resort is not a new verdict.
+                    logger.warning("[DUAL] wide sync failed: %s: %s", type(exc).__name__, str(exc)[:180])
+                logger.info("[DUAL] sync wide samples complete count=%d", len(wide_measurements))
+                mark("sync.wide_samples", count=len(wide_measurements))
+                wide_constant = self._constant_candidate(
+                    wide_measurements, minimum=self.SYNC_WIDE_MIN_CORRELATION
+                )
+                if wide_constant is not None:
+                    measured, deviation, confidence = wide_constant
+                    result = {
+                        "status": "ok",
+                        "offset": round(-measured + video_start_time, 3),
+                        "rate": 1.0,
+                        "confidence": confidence,
+                        "deviation": deviation,
+                        "sync_mode": "wide",
+                        "video_duration": video_duration,
+                        "audio_duration": audio_duration,
+                        "measurements": wide_measurements,
+                    }
+                elif wide_measurements:
+                    result["wide_measurements"] = wide_measurements
         if result["status"] != "ok":
             def _summarize(items):
                 try:
@@ -1226,4 +1387,5 @@ class SyncEngine:
         if reference_audio_url and result.get("status") == "ok":
             result["video_start_time"] = round(video_start_time, 3)
         result["cache_key"] = cache_key
+        mark("sync.total")
         return result
