@@ -114,7 +114,7 @@ proot-distro login "$DISTRO_NAME" -- bash -s <<'UBUNTU_SETUP'
             apt-get update -y
         fi
         echo "[INFO] Inside Ubuntu: Installing Chromium and ChromeDriver..."
-        apt-get install -y --no-install-recommends --fix-missing chromium chromium-driver
+        apt-get install -y --no-install-recommends --fix-missing chromium chromium-driver libgl1-mesa-dri
         if command -v chromedriver >/dev/null 2>&1; then
             mkdir -p /app
             ln -sf "$(command -v chromedriver)" /app/chromedriver
@@ -334,6 +334,23 @@ if [ -f .env ]; then
     # shellcheck disable=SC1091
     . ./.env
     set +a
+fi
+
+# Force Cloudflare DNS for every process (Chromium, Node, FlareSolverr), mirroring entrypoint.sh.
+if [ -w /etc/resolv.conf ]; then
+    if "$VENV_PYTHON" - <<'PY' >/dev/null 2>&1
+import dns.resolver
+r = dns.resolver.Resolver(configure=False)
+r.nameservers = ["1.1.1.1"]
+r.lifetime = 3
+r.resolve("cloudflare.com", "A")
+PY
+    then
+        printf 'nameserver 1.1.1.1\nnameserver 1.0.0.1\noptions timeout:2 attempts:2\n' > /etc/resolv.conf
+        echo "DNS: Cloudflare (1.1.1.1, 1.0.0.1)."
+    else
+        echo "DNS: Cloudflare unreachable from this network; keeping current resolver."
+    fi
 fi
 
 PORT=${PORT:-7860}
